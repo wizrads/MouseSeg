@@ -46,6 +46,7 @@ preferred-citation:
   year: 2026
   month: 11
   journal: "arXiv preprint arXiv:2611.35548"
+  doi: "10.48550/arXiv.2611.35548"
   url: "https://arxiv.org/abs/2611.35548"
   identifiers:
     - type: url

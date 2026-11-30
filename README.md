@@ -4,7 +4,7 @@ Open-source 3D murine micro-CT and cone-beam CT (CBCT) segmentation of 10 organs
 
 **Try instantly in your browser (zero install, 100% local):** [https://mouseseg.joeyschulz.com](https://mouseseg.joeyschulz.com)
 
-**Paper:** [arXiv:2611.35548](https://arxiv.org/abs/2611.35548)
+**Paper:** [arXiv:2611.35548](https://doi.org/10.48550/arXiv.2611.35548)
 
 ![MouseSeg Browser App](assets/web_app_demo.png)
 
@@ -127,6 +127,7 @@ If you use MouseSeg in your research, please cite:
   eprint        = {2611.35548},
   archivePrefix = {arXiv},
   primaryClass  = {eess.IV},
+  doi           = {10.48550/arXiv.2611.35548},
   url           = {https://arxiv.org/abs/2611.35548},
   note          = {Code: https://github.com/wizrads/MouseSeg. Web application: https://mouseseg.joeyschulz.com}
 }
