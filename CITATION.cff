@@ -44,5 +44,11 @@ preferred-citation:
     - family-names: Bednarz
       given-names: Bryan P.
   year: 2026
-  url: "https://github.com/wizrads/MouseSeg"
-  notes: "arXiv preprint; Web application: https://mouseseg.joeyschulz.com"
+  month: 11
+  journal: "arXiv preprint arXiv:2611.35548"
+  url: "https://arxiv.org/abs/2611.35548"
+  identifiers:
+    - type: url
+      value: "https://arxiv.org/abs/2611.35548"
+      description: "arXiv:2611.35548"
+  notes: "Code: https://github.com/wizrads/MouseSeg; Web application: https://mouseseg.joeyschulz.com"

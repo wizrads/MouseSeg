@@ -4,6 +4,8 @@ Open-source 3D murine micro-CT and cone-beam CT (CBCT) segmentation of 10 organs
 
 **Try instantly in your browser (zero install, 100% local):** [https://mouseseg.joeyschulz.com](https://mouseseg.joeyschulz.com)
 
+**Paper:** [arXiv:2611.35548](https://arxiv.org/abs/2611.35548)
+
 ![MouseSeg Browser App](assets/web_app_demo.png)
 
 ## Highlights
@@ -120,10 +122,13 @@ If you use MouseSeg in your research, please cite:
 @article{schulz2026mouseseg,
   title         = {{MouseSeg}: Open Source 3D Mouse Organ and Tumor {CT} Segmentation in Under 10 Seconds Without {GPUs}},
   author        = {Schulz, Joseph B. and Haasch, Campbell and Kwon, Ohyun and Bednarz, Bryan P.},
+  journal       = {arXiv preprint arXiv:2611.35548},
   year          = {2026},
+  eprint        = {2611.35548},
   archivePrefix = {arXiv},
-  url           = {https://github.com/wizrads/MouseSeg},
-  note          = {Web application: https://mouseseg.joeyschulz.com}
+  primaryClass  = {eess.IV},
+  url           = {https://arxiv.org/abs/2611.35548},
+  note          = {Code: https://github.com/wizrads/MouseSeg. Web application: https://mouseseg.joeyschulz.com}
 }
 ```
 
