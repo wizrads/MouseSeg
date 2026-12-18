@@ -13,7 +13,7 @@ Open-source 3D murine micro-CT and cone-beam CT (CBCT) segmentation of 10 organs
 - **10 mouse organs + subcutaneous tumor + cradle-stripped body mask** in `< 10 s` on a laptop or desktop CPU.
 - **Under 1 MB model weights** (`0.96 MB` unified 3D model, `0.94 MB` 3D tumor specialist) included in `models/`.
 - **Zero GPU and zero PyTorch required for inference** (`numpy`, `scipy`, `nibabel`, `onnxruntime` only).
-- **Scanner-robust CT preprocessing**: automatic RAS orientation standardization, `-400 HU` clipped-air restoration, `0.20 mm` isotropic resampling, soft-tissue HU calibration, and 3D connected-component postprocessing.
+- **Scanner-robust CT preprocessing**: automatic 24-orientation 3D pose canonicalization to RAS, `-400 HU` clipped-air restoration, `0.20 mm` isotropic resampling, soft-tissue HU calibration, and 3D connected-component postprocessing.
 
 ![3D Mouse Organ and Tumor Segmentation](assets/fig1_3d_showcase.png)
 

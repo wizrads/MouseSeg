@@ -13,6 +13,14 @@ import onnxruntime as ort
 from scipy import ndimage
 
 from .body import compute_body_mask, fill_2d_slice_holes, is_preclipped_air_hu, lateral_border_values, save_nifti_mask
+from .pose import (
+    ORIENTATIONS_24,
+    apply_inverse_orient,
+    apply_orient,
+    inverse_permute_spacing,
+    load_pose_model,
+    predict_pose_24,
+)
 from .postprocess import (
     STRUCTURE_NAMES,
     clean_organ_masks,
@@ -62,6 +70,7 @@ def load_onnx_model(onnx_path, num_threads=4):
     config.setdefault("soft_tissue_max_shift_hu", 25.0)
     config.setdefault("window_slices", int(config.get("recommended_max_3d_depth_voxels", 128)))
     config.setdefault("window_overlap", float(config.get("recommended_window_overlap", 0.25)))
+    config["_ort_threads"] = int(num_threads)
     return session, config
 
 
@@ -668,6 +677,7 @@ def segment_ct_volume(
     body_mask_path=None,
     compute_body=False,
     orientation_mode="auto",
+    pose_session=None,
 ):
     """Run the 5-step 3D mouse CT segmentation pipeline on a single NIfTI volume."""
     t_start = time.perf_counter()
@@ -675,11 +685,34 @@ def segment_ct_volume(
     tumor_only = bool(config.get("tumor_only", False))
     tumor_id = int(config.get("tumor_label_id", 12))
 
-    # 1. Load NIfTI, reorient to RAS, strip external composite cradles, and align mouse pose
+    # 1. Load NIfTI, reorient to RAS, canonicalize 24-way 3D pose, and strip external composite cradles
     ct_img, raw_3d, orig_slope, orig_inter, geom_affine, orig_spacing_mm = load_ct_nifti(input_path)
     raw_ras, ras_spacing_mm, from_ras = reorient_to_ras(raw_3d, geom_affine)
+
+    pose_k = 0
+    pose_conf = 1.0
+    pose_method = "header"
+    use_heuristic_pose = False
+    if orientation_mode == "auto":
+        p_sess = pose_session if pose_session is not None else load_pose_model(num_threads=int(config.get("_ort_threads", 4)))
+        if p_sess is not None:
+            pred_k, pred_conf = predict_pose_24(p_sess, raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter)
+            pose_conf = pred_conf
+            if pred_conf >= 0.50:
+                pose_k = pred_k
+                pose_method = "posenet24"
+                if pose_k != 0:
+                    raw_ras = apply_inverse_orient(raw_ras, pose_k)
+                    ras_spacing_mm = inverse_permute_spacing(ras_spacing_mm, pose_k)
+            else:
+                use_heuristic_pose = True
+                pose_method = "heuristic"
+        else:
+            use_heuristic_pose = True
+            pose_method = "heuristic"
+
     raw_ras, ras_spacing_mm, slope, inter, perm, k_rot90, z_flip = estimate_mouse_pose_and_mask_cradle(
-        raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter, auto_pose=(orientation_mode == "auto")
+        raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter, auto_pose=use_heuristic_pose
     )
 
     # 2. Crop exterior air around the mouse and resample to 0.20 mm
@@ -760,6 +793,8 @@ def segment_ct_volume(
             out = np.rot90(out, k=(-k_rot90) % 4, axes=(0, 1))
         if perm != (0, 1, 2):
             out = np.transpose(out, tuple(int(i) for i in np.argsort(perm)))
+        if pose_k != 0:
+            out = apply_orient(out, pose_k)
         return nib.orientations.apply_orientation(out, from_ras)
 
     seg_native_3d = invert_to_input_grid(full_ras_seg)
@@ -788,11 +823,20 @@ def segment_ct_volume(
     stats = compute_structure_stats(
         raw_3d, orig_slope, orig_inter, seg_native_3d, orig_spacing_mm, tumor_only=tumor_only, body_mask_3d=body_native_3d
     )
+    pose_spec = ORIENTATIONS_24[pose_k]
     return {
         "input_path": str(input_path),
         "output_path": str(output_path) if output_path is not None else None,
         "body_mask_path": str(body_mask_path) if body_mask_path is not None else None,
-        "pose": {"perm": list(perm), "k_rot90": int(k_rot90), "z_flip": bool(z_flip)},
+        "pose": {
+            "method": pose_method,
+            "pose_id": int(pose_k),
+            "confidence": round(float(pose_conf), 4),
+            "perm": list(pose_spec["perm"]) if pose_method == "posenet24" else list(perm),
+            "flips": list(pose_spec["flips"]) if pose_method == "posenet24" else [1, 1, -1 if z_flip else 1],
+            "k_rot90": int(k_rot90),
+            "z_flip": bool(z_flip),
+        },
         "total_seconds": time.perf_counter() - t_start,
         "ort_seconds": ort_seconds,
         "stats": stats,
