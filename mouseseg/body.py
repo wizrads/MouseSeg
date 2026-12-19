@@ -443,6 +443,7 @@ def _refine_z_extruded_hw_logits_inplace(logits, hu_grid, col_margin=1.7, rod_ma
     p_hw_zloc = ndimage.uniform_filter1d(_dilate_xy3_f32(p_hw), size=29, axis=2, mode="nearest")
     rod_cand = (~deep_interior) & (hu_grid > np.float32(520.0)) & (p_hw >= np.float32(0.014)) & (p_hw_zloc >= np.float32(0.06))
     rod_seed = (~deep_interior) & (hu_grid > np.float32(520.0)) & (p_hw >= np.float32(0.35)) & (p_hw_zloc >= np.float32(0.10))
+    rod_confirmed = np.zeros(V3_BODY_GRID_SHAPE, dtype=bool)
     if np.any(rod_seed):
         rod_tr = rod_seed.copy()
         nz = logits.shape[3]
@@ -454,6 +455,8 @@ def _refine_z_extruded_hw_logits_inplace(logits, hu_grid, col_margin=1.7, rod_ma
                 rod_tr[:, :, z] |= rod_cand[:, :, z] & _dilate_xy3_bool(rod_tr[:, :, z + 1])
         if int(np.count_nonzero(np.any(rod_tr, axis=(0, 1)))) >= int(0.28 * nz):
             logits[2][rod_tr] = np.maximum(logits[2][rod_tr], logits[1][rod_tr] + np.float32(rod_margin))
+            rod_confirmed = _dilate6_bool(rod_tr, iters=1)
+    return rod_confirmed
 
 
 def predict_body_mask_v3_onnx(
@@ -465,6 +468,7 @@ def predict_body_mask_v3_onnx(
     guided_radius=1,
     guided_eps=2.5e-3,
     prob_thresh=0.425,
+    return_hw_info=False,
 ):
     """Run `mouse_body_v3.onnx` + 2-Channel Fast 3D Guided Filter + 3D binomial smoothing to produce a single-CC Body mask."""
     thr_f = np.float32(prob_thresh)
@@ -477,11 +481,13 @@ def predict_body_mask_v3_onnx(
     logits = np.array(session.run(None, {in_name: x_3ch[None]})[0][0], dtype=np.float32, copy=True)
     if logits.shape != (3, *V3_BODY_GRID_SHAPE) or not np.isfinite(logits).all():
         raise ValueError(f"Invalid mouse_body_v3 logits shape: {logits.shape}")
-    _refine_z_extruded_hw_logits_inplace(logits, hu_grid)
+    rod_96 = _refine_z_extruded_hw_logits_inplace(logits, hu_grid)
+    hw_info = (rod_96, (x0, x1, y0, y1, z0, z1)) if return_hw_info else None
 
     raw_96 = logits[1] > np.maximum(logits[0], logits[2])
     if not np.any(raw_96):
-        return np.zeros(raw_ras.shape, dtype=bool)
+        empty = np.zeros(raw_ras.shape, dtype=bool)
+        return (empty, hw_info) if return_hw_info else empty
     rc = np.nonzero(raw_96)
     rx0, rx1 = max(0, int(rc[0].min()) - 1), min(V3_BODY_GRID_SHAPE[0], int(rc[0].max()) + 2)
     ry0, ry1 = max(0, int(rc[1].min()) - 1), min(V3_BODY_GRID_SHAPE[1], int(rc[1].max()) + 2)
@@ -512,7 +518,8 @@ def predict_body_mask_v3_onnx(
     wz_f = _linear_upsample_weights_1d(V3_BODY_GRID_SHAPE[2], fz_n)[:, gz0:gz1]
     ax, ay, az = np.flatnonzero(wx_f.sum(1) > 1e-5), np.flatnonzero(wy_f.sum(1) > 1e-5), np.flatnonzero(wz_f.sum(1) > 1e-5)
     if ax.size == 0 or ay.size == 0 or az.size == 0:
-        return np.zeros(raw_ras.shape, dtype=bool)
+        empty = np.zeros(raw_ras.shape, dtype=bool)
+        return (empty, hw_info) if return_hw_info else empty
 
     ux0, ux1 = int(ax[0]), int(ax[-1]) + 1
     uy0, uy1 = int(ay[0]), int(ay[-1]) + 1
@@ -674,7 +681,7 @@ def predict_body_mask_v3_onnx(
     if pre_strides == (1, 1, 1):
         _fast_keep_largest_3d_cc_inplace(mf_sub)
         out_mask[x0 + ux0 : x0 + ux1, y0 + uy0 : y0 + uy1, z0 + uz0 : z0 + uz1] = mf_sub
-        return out_mask
+        return (out_mask, hw_info) if return_hw_info else out_mask
 
     fc = keep_largest_3d_cc(soft_sub >= thr_f)
     fc_d1 = _dilate6_bool(fc, iters=1)
@@ -686,7 +693,7 @@ def predict_body_mask_v3_onnx(
     out_mask[x0:x1, y0:y1, z0:z1] = _upsample_subbox_strided_to_native(
         src_sub, sub_box, fine_shape, (x1 - x0, y1 - y0, z1 - z0), thresh=prob_thresh
     )
-    return out_mask
+    return (out_mask, hw_info) if return_hw_info else out_mask
 
 
 def compute_body_mask(

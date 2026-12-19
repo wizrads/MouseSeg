@@ -679,47 +679,6 @@ def compute_structure_stats(raw_3d, slope, inter, seg_mask_3d, voxel_spacing_mm,
     return rows
 
 
-def _prepare_body_stripped_crop_hu(crop_raw, body_crop, spacing_mm, slope=1.0, inter=0.0):
-    """
-    Build a hardware-stripped float32 HU crop around `body_crop` in 64-slice Z-chunks:
-      - Outside a 1.2 mm soft-tissue skin/tumor buffer (`halo_crop`), all scanner beds/tubes/plates/rails are set to -1000 HU.
-      - Inside the 0..1.2 mm skin halo (`halo_crop & ~body_crop`), dense bone-like rails (> 300 HU) are stripped flush at 0.0 mm
-        while preserving the natural skin-to-air / subcutaneous-tumor partial-volume rim for the 3D U-Net.
-    """
-    eff_slope = float(slope) if slope != 0.0 else 1.0
-    strides_p = [max(1, crop_raw.shape[i] // 160, int(round(0.40 / max(spacing_mm[i], 1e-4)))) for i in range(3)]
-    sub_hu = np.asarray(crop_raw[::strides_p[0], ::strides_p[1], ::strides_p[2]], dtype=np.float32) * eff_slope + float(inter)
-    b_p10 = float(np.percentile(lateral_border_values(sub_hu), 10.0)) if sub_hu.size > 0 else -1000.0
-    did_preclip = is_preclipped_air_hu(sub_hu, border_p10_hu=b_p10, wide_padded=True)
-
-    st_h = tuple(2 if s < 0.13 else 1 for s in spacing_mm)
-    b_sub = body_crop[::st_h[0], ::st_h[1], ::st_h[2]] if st_h != (1, 1, 1) else body_crop
-    min_sp_h = max(min(spacing_mm[i] * st_h[i] for i in range(3)), 0.08)
-    iters_h = max(1, int(round(1.2 / min_sp_h)))
-    halo_sub = _dilate6_bool(b_sub, iters=iters_h)
-    ux = np.minimum(np.arange(crop_raw.shape[0]) // st_h[0], halo_sub.shape[0] - 1)
-    uy = np.minimum(np.arange(crop_raw.shape[1]) // st_h[1], halo_sub.shape[1] - 1)
-    uz = np.minimum(np.arange(crop_raw.shape[2]) // st_h[2], halo_sub.shape[2] - 1)
-
-    out_hu = np.empty(crop_raw.shape, dtype=np.float32)
-    nz = crop_raw.shape[2]
-    for z0 in range(0, nz, 64):
-        z1 = min(nz, z0 + 64)
-        sl = np.array(crop_raw[:, :, z0:z1], dtype=np.float32, copy=True)
-        if eff_slope != 1.0:
-            sl *= np.float32(eff_slope)
-        if inter != 0.0:
-            sl += np.float32(inter)
-        if did_preclip:
-            sl[(sl >= -415.0) & (sl <= -395.0)] = np.float32(-1000.0)
-        halo_sl = halo_sub[np.ix_(ux, uy, uz[z0:z1])] if st_h != (1, 1, 1) else halo_sub[:, :, z0:z1]
-        body_sl = body_crop[:, :, z0:z1]
-        sl[~halo_sl] = np.float32(-1000.0)
-        sl[halo_sl & (~body_sl) & (sl > np.float32(300.0))] = np.float32(-1000.0)
-        out_hu[:, :, z0:z1] = sl
-    return out_hu, did_preclip
-
-
 def segment_ct_volume(
     input_path,
     session,
@@ -731,14 +690,14 @@ def segment_ct_volume(
     pose_session=None,
     body_session=None,
 ):
-    """Run the 3D mouse CT pose, neural body/cradle stripping, and organ/tumor segmentation pipeline on a NIfTI volume."""
+    """Run the 5-step 3D mouse CT pose, organ/tumor segmentation, and neural body/cradle mask pipeline on a NIfTI volume."""
     t_start = time.perf_counter()
     need_body = (body_mask_path is not None) or bool(compute_body)
     tumor_only = bool(config.get("tumor_only", False))
     tumor_id = int(config.get("tumor_label_id", 12))
     ort_threads = int(config.get("_ort_threads", 4))
 
-    # 1. Load NIfTI, reorient to RAS, and canonicalize 24-way 3D pose (`mouse_pose_24.onnx`)
+    # 1. Load NIfTI, reorient to RAS, canonicalize 24-way 3D pose, and prepare unmodified view for `mouse_body_v3.onnx`
     ct_img, raw_3d, orig_slope, orig_inter, geom_affine, orig_spacing_mm = load_ct_nifti(input_path)
     raw_ras, ras_spacing_mm, from_ras = reorient_to_ras(raw_3d, geom_affine)
 
@@ -764,85 +723,66 @@ def segment_ct_volume(
             use_heuristic_pose = True
             pose_method = "heuristic"
 
-    # Check if scan is calibrated physical HU and load `mouse_body_v3.onnx` (graceful fallback if missing/disabled)
-    strides_cal = [max(1, raw_ras.shape[i] // 160, int(round(0.45 / max(ras_spacing_mm[i], 1e-4)))) for i in range(3)]
+    # Keep zero-copy unstripped RAS view for `mouse_body_v3.onnx` while feeding the exact original CT & crop to the 10-organ/tumor U-Net
+    raw_ras_unstripped = raw_ras
+    raw_ras, ras_spacing_mm, slope, inter, perm, k_rot90, z_flip = estimate_mouse_pose_and_mask_cradle(
+        raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter, auto_pose=use_heuristic_pose
+    )
+    if perm != (0, 1, 2):
+        raw_ras_unstripped = np.transpose(raw_ras_unstripped, perm)
+    if k_rot90:
+        raw_ras_unstripped = np.rot90(raw_ras_unstripped, k=k_rot90, axes=(0, 1))
+    if z_flip:
+        raw_ras_unstripped = np.flip(raw_ras_unstripped, axis=2)
+
+    strides_cal = [max(1, raw_ras_unstripped.shape[i] // 160, int(round(0.45 / max(ras_spacing_mm[i], 1e-4)))) for i in range(3)]
     eff_orig_slope = orig_slope if orig_slope != 0.0 else 1.0
-    probe_hu = np.asarray(raw_ras[::strides_cal[0], ::strides_cal[1], ::strides_cal[2]], dtype=np.float32) * np.float32(eff_orig_slope) + np.float32(orig_inter)
+    probe_hu = (
+        np.asarray(raw_ras_unstripped[::strides_cal[0], ::strides_cal[1], ::strides_cal[2]], dtype=np.float32) * np.float32(eff_orig_slope)
+        + np.float32(orig_inter)
+    )
     probe_b10 = float(np.percentile(lateral_border_values(probe_hu), 10.0)) if probe_hu.size > 0 else -1000.0
     is_cal_hu = bool((probe_b10 < -350.0) or is_preclipped_air_hu(probe_hu, border_p10_hu=probe_b10, wide_padded=True))
     del probe_hu
 
     b_sess = None if (body_session is False) else (body_session if body_session is not None else load_body_model(num_threads=ort_threads))
     full_ras_body = None
+    body_hw_info = None
     body_method = "heuristic"
     body_ort_seconds = 0.0
-
     if b_sess is not None and is_cal_hu:
-        perm, k_rot90, z_flip = (0, 1, 2), 0, False
-        slope, inter = orig_slope, orig_inter
-        if use_heuristic_pose:
-            perm, k_rot90, z_flip = estimate_mouse_pose(raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter)
-            if perm != (0, 1, 2):
-                raw_ras = np.transpose(raw_ras, perm)
-                ras_spacing_mm = tuple(ras_spacing_mm[p] for p in perm)
-            if k_rot90:
-                raw_ras = np.rot90(raw_ras, k=k_rot90, axes=(0, 1))
-                if k_rot90 % 2 == 1:
-                    ras_spacing_mm = (ras_spacing_mm[1], ras_spacing_mm[0], ras_spacing_mm[2])
-            if z_flip:
-                raw_ras = np.flip(raw_ras, axis=2)
-
         t_b0 = time.perf_counter()
-        pred_body = predict_body_mask_v3_onnx(b_sess, raw_ras, ras_spacing_mm, slope=slope, inter=inter)
+        pred_body, pred_hw_info = predict_body_mask_v3_onnx(
+            b_sess, raw_ras_unstripped, ras_spacing_mm, slope=orig_slope, inter=orig_inter, return_hw_info=True
+        )
         body_ort_seconds = time.perf_counter() - t_b0
         if np.any(pred_body):
             full_ras_body = pred_body
+            body_hw_info = pred_hw_info
             body_method = "mouse_body_v3"
+    del raw_ras_unstripped
 
-    # 2. Crop around mouse body (stripping external cradles, rails, and tubes) and resample to 0.20 mm
+    # 2. Exact original unstripped bounding-box crop and 0.20 mm resampling for the 10-organ / tumor 3D U-Net
+    x0, x1, y0, y1, z0, z1 = find_mouse_bounding_box(raw_ras, ras_spacing_mm, slope=slope, inter=inter)
+    crop_raw = raw_ras[x0:x1, y0:y1, z0:z1]
     target_sp = config.get("target_spacing_mm", [0.2, 0.2, 0.2])
-    body_hu_ras = None
-    did_net_harm = False
-    did_body_harm = False
+    res_shape = tuple(
+        int(dim) if abs(sp_in - sp_tgt) / max(sp_tgt, 1e-6) <= 0.03 else max(1, int(round(dim * sp_in / sp_tgt)))
+        for dim, sp_in, sp_tgt in zip(crop_raw.shape, ras_spacing_mm, target_sp)
+    )
+    eff_spacing = tuple(crop_raw.shape[i] * ras_spacing_mm[i] / max(res_shape[i], 1) for i in range(3))
 
-    if full_ras_body is not None:
-        xs = np.flatnonzero(full_ras_body.any(axis=(1, 2)))
-        ys = np.flatnonzero(full_ras_body[xs[0] : xs[-1] + 1].any(axis=(0, 2)))
-        zs = np.flatnonzero(full_ras_body[xs[0] : xs[-1] + 1, ys[0] : ys[-1] + 1].any(axis=(0, 1)))
-        pad = [int(math.ceil(3.5 / max(s, 1e-4))) for s in ras_spacing_mm]
-        x0, x1 = max(0, int(xs[0]) - pad[0]), min(raw_ras.shape[0], int(xs[-1]) + 1 + pad[0])
-        y0, y1 = max(0, int(ys[0]) - pad[1]), min(raw_ras.shape[1], int(ys[-1]) + 1 + pad[1])
-        z0, z1 = max(0, int(zs[0]) - pad[2]), min(raw_ras.shape[2], int(zs[-1]) + 1 + pad[2])
-        crop_raw = raw_ras[x0:x1, y0:y1, z0:z1]
-        res_shape = tuple(
-            int(dim) if abs(sp_in - sp_tgt) / max(sp_tgt, 1e-6) <= 0.03 else max(1, int(round(dim * sp_in / sp_tgt)))
-            for dim, sp_in, sp_tgt in zip(crop_raw.shape, ras_spacing_mm, target_sp)
-        )
-        eff_spacing = tuple(crop_raw.shape[i] * ras_spacing_mm[i] / max(res_shape[i], 1) for i in range(3))
-        crop_clean_hu, did_net_harm = _prepare_body_stripped_crop_hu(
-            crop_raw, full_ras_body[x0:x1, y0:y1, z0:z1], ras_spacing_mm, slope=slope, inter=inter
-        )
-        ct_res_ras = resample_volume(crop_clean_hu, res_shape, slope=1.0, inter=0.0)
-        del crop_clean_hu
+    if config.get("harmonize_air_floor", True):
+        crop_net, net_slope, net_inter, did_net_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-1000.0)
     else:
-        raw_ras, ras_spacing_mm, slope, inter, perm, k_rot90, z_flip = estimate_mouse_pose_and_mask_cradle(
-            raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter, auto_pose=use_heuristic_pose
-        )
-        x0, x1, y0, y1, z0, z1 = find_mouse_bounding_box(raw_ras, ras_spacing_mm, slope=slope, inter=inter)
-        crop_raw = raw_ras[x0:x1, y0:y1, z0:z1]
-        res_shape = tuple(
-            int(dim) if abs(sp_in - sp_tgt) / max(sp_tgt, 1e-6) <= 0.03 else max(1, int(round(dim * sp_in / sp_tgt)))
-            for dim, sp_in, sp_tgt in zip(crop_raw.shape, ras_spacing_mm, target_sp)
-        )
-        eff_spacing = tuple(crop_raw.shape[i] * ras_spacing_mm[i] / max(res_shape[i], 1) for i in range(3))
-        if config.get("harmonize_air_floor", True):
-            crop_net, net_slope, net_inter, did_net_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-1000.0)
-        else:
-            crop_net, net_slope, net_inter, did_net_harm = crop_raw, slope, inter, False
-        ct_res_ras = resample_volume(crop_net, res_shape, slope=net_slope, inter=net_inter)
-        if need_body:
-            crop_b, b_slope, b_inter, did_body_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-650.0)
-            body_hu_ras = resample_volume(crop_b, res_shape, slope=b_slope, inter=b_inter) if did_body_harm else ct_res_ras.copy()
+        crop_net, net_slope, net_inter, did_net_harm = crop_raw, slope, inter, False
+    ct_res_ras = resample_volume(crop_net, res_shape, slope=net_slope, inter=net_inter)
+
+    body_hu_ras = None
+    did_body_harm = False
+    if need_body and full_ras_body is None:
+        crop_b, b_slope, b_inter, did_body_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-650.0)
+        body_hu_ras = resample_volume(crop_b, res_shape, slope=b_slope, inter=b_inter) if did_body_harm else ct_res_ras.copy()
 
     # 3. Normalize HU windows in (Z, X, Y) order for the 3D U-Net
     ct_dhw = np.ascontiguousarray(np.transpose(ct_res_ras, (2, 0, 1)), dtype=np.float32)
@@ -894,8 +834,21 @@ def segment_ct_volume(
         seg_crop = full_ras_seg[x0:x1, y0:y1, z0:z1]
         body_crop = full_ras_body[x0:x1, y0:y1, z0:z1]
         body_d1 = _dilate6_bool(body_crop, iters=1)
-        # Strictly zero any external Bone/rail (10) outside body_crop and internal organs (1..9) outside 1-voxel skin halo
-        seg_crop[(seg_crop == 10) & (~body_crop)] = 0
+        # Zero external Bone/rail (10) voxels inside Class 2 Hardware while preserving open-air incisors, tail, & toes
+        ext_bone = (seg_crop == 10) & (~body_crop)
+        if np.any(ext_bone) and body_hw_info is not None:
+            hw_96, (bx0, bx1, by0, by1, bz0, bz1) = body_hw_info
+            ex, ey, ez = np.nonzero(ext_bone)
+            gx, gy, gz = x0 + ex, y0 + ey, z0 + ez
+            in_box = (gx >= bx0) & (gx < bx1) & (gy >= by0) & (gy < by1) & (gz >= bz0) & (gz < bz1)
+            drop_b = ~in_box
+            if np.any(in_box):
+                ix96 = np.clip(((gx[in_box] - bx0) * hw_96.shape[0]) // max(bx1 - bx0, 1), 0, hw_96.shape[0] - 1)
+                iy96 = np.clip(((gy[in_box] - by0) * hw_96.shape[1]) // max(by1 - by0, 1), 0, hw_96.shape[1] - 1)
+                iz96 = np.clip(((gz[in_box] - bz0) * hw_96.shape[2]) // max(bz1 - bz0, 1), 0, hw_96.shape[2] - 1)
+                drop_b[in_box] = hw_96[ix96, iy96, iz96]
+            if np.any(drop_b):
+                seg_crop[ex[drop_b], ey[drop_b], ez[drop_b]] = 0
         seg_crop[(seg_crop >= 1) & (seg_crop <= 9) & (~body_d1)] = 0
         tum_crop = seg_crop == tumor_id
         if np.any(tum_crop & (~body_crop)):
@@ -907,8 +860,15 @@ def segment_ct_volume(
                     seg_crop[drop_t] = 0
         if not tumor_only:
             keep_largest_components(full_ras_seg, exclude_labels=(tumor_id,))
-        # Guarantee zero organ/tumor voxels outside body_mask while preserving exact single-CC topology (`n_cc == 1`)
-        body_crop |= seg_crop > 0
+        # Guarantee zero organ/tumor voxels outside body_mask and 6-connected single-CC topology (`n_cc == 1`)
+        if np.any((seg_crop > 0) & (~body_crop)):
+            from .body import _erode6_bool, _fast_keep_largest_3d_cc_inplace
+            body_crop |= seg_crop > 0
+            # Close 1-voxel diagonal corners on newly added incisor/toe tips so 26-connected bone tips stay 6-connected
+            closed_tips = _erode6_bool(_dilate6_bool(body_crop, iters=1), iters=1)
+            body_crop |= closed_tips & _dilate6_bool(seg_crop > 0, iters=1)
+            _fast_keep_largest_3d_cc_inplace(body_crop)
+            seg_crop[~body_crop] = 0
     elif not tumor_only:
         keep_largest_components(full_ras_seg, exclude_labels=(tumor_id,))
 
