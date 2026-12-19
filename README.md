@@ -11,9 +11,9 @@ Open-source 3D murine micro-CT and cone-beam CT (CBCT) segmentation of 10 organs
 ## Highlights
 
 - **10 mouse organs + subcutaneous tumor + cradle-stripped body mask** in `< 10 s` on a laptop or desktop CPU.
-- **Under 1 MB model weights** (`0.96 MB` unified 3D model, `0.94 MB` 3D tumor specialist) included in `models/`.
+- **Under 1 MB model weights** (`0.96 MB` unified 3D model, `0.94 MB` 3D tumor specialist, `0.42 MB` 3D body & cradle network, `0.31 MB` 24-orientation pose network) included in `models/`.
 - **Zero GPU and zero PyTorch required for inference** (`numpy`, `scipy`, `nibabel`, `onnxruntime` only).
-- **Scanner-robust CT preprocessing**: automatic 24-orientation 3D pose canonicalization to RAS, `-400 HU` clipped-air restoration, `0.20 mm` isotropic resampling, soft-tissue HU calibration, and 3D connected-component postprocessing.
+- **Scanner-robust CT preprocessing**: automatic 24-orientation 3D pose canonicalization to RAS (`models/mouse_pose_24.onnx`), dedicated 3D whole-body & cradle/rail segmentation (`models/mouse_body_v3.onnx`), `-400 HU` clipped-air restoration, `0.20 mm` isotropic resampling, soft-tissue HU calibration, and 3D connected-component postprocessing.
 
 ![3D Mouse Organ and Tumor Segmentation](assets/fig1_3d_showcase.png)
 
@@ -59,7 +59,7 @@ python segment_mouse.py -i ./scans_in -o ./masks_out --threads 4
 | `10` | Bone | Whole-body skeleton |
 | `12` | Subcutaneous tumor | Flank or subcutaneous xenograft/syngeneic tumor |
 
-When `--body-mask` is enabled, MouseSeg also writes a separate binary (`0/1`) whole-mouse body mask with animal beds, cradles, and positioning rails removed.
+When `--body-mask` is enabled, MouseSeg also writes a separate binary (`0/1`) single-component whole-mouse body mask (`models/mouse_body_v3.onnx` + 3D guided boundary refinement, trained on open-source Rosenhain et al. 2018 micro-CT data) with touching animal beds, cradles, tubes, plates, and positioning rails removed.
 
 ## Validation & CPU Efficiency
 

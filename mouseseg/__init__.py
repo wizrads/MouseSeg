@@ -1,6 +1,6 @@
 """MouseSeg: pure-CPU 3D mouse CT organ and tumor segmentation."""
 
-from .body import compute_body_mask, save_nifti_mask
+from .body import compute_body_mask, load_body_model, predict_body_mask_v3_onnx, save_nifti_mask
 from .pose import (
     ORIENTATIONS_24,
     apply_inverse_orient,
@@ -20,10 +20,12 @@ __all__ = [
     "clean_organ_masks",
     "clean_tumor_mask",
     "compute_body_mask",
+    "load_body_model",
     "load_ct_nifti",
     "load_onnx_model",
     "load_pose_model",
     "normalize_hu",
+    "predict_body_mask_v3_onnx",
     "predict_pose_24",
     "preprocess_hu_to_cube48",
     "reorient_to_ras",
