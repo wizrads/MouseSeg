@@ -153,14 +153,35 @@ def preprocess_hu_to_cube48(raw_3d, spacing_mm, slope=1.0, inter=0.0):
     if len(sp) != 3 or any((not math.isfinite(s)) or s <= 0.0 for s in sp):
         raise ValueError(f"Invalid spacing_mm: {spacing_mm}")
 
-    # 1. Symmetric ~0.80 mm coarse grid for orientation-invariant air check, cradle stripping, and tight mouse bbox
-    coarse_shape = tuple(max(8, int(round(raw_3d.shape[i] * sp[i] / 0.80))) for i in range(3))
-    coarse_sp = tuple((raw_3d.shape[i] * sp[i]) / float(coarse_shape[i]) for i in range(3))
+    # 1. Centered odd-integer pre-striding down to <= 0.35 mm (exact SO(3) symmetry across all 24 rotations/flips),
+    #    followed by anti-aliased ~0.80 mm box projection for air check, cradle stripping, and tight mouse bbox.
+    pre_strides = tuple(5 if s < 0.06 else (3 if s < 0.14 else 1) for s in sp)
+    if pre_strides != (1, 1, 1):
+        slices = []
+        eff_sp = []
+        for i, st in enumerate(pre_strides):
+            n = raw_3d.shape[i]
+            count = max(1, (n + st - 1) // st)
+            span = (count - 1) * st
+            if (n - 1 - span) % 2 == 1 and count > 1:
+                count -= 1
+                span = (count - 1) * st
+            start = (n - 1 - span) // 2
+            slices.append(slice(start, start + span + 1, st))
+            eff_sp.append(sp[i] * st)
+        sub_in = raw_3d[slices[0], slices[1], slices[2]]
+        sp_in = tuple(eff_sp)
+    else:
+        sub_in = raw_3d
+        sp_in = sp
+
+    coarse_shape = tuple(max(8, int(round(sub_in.shape[i] * sp_in[i] / 0.80))) for i in range(3))
+    coarse_sp = tuple((sub_in.shape[i] * sp_in[i]) / float(coarse_shape[i]) for i in range(3))
     coarse_weights = [
-        _box_projection_weights(raw_3d.shape[i], sp[i], 0.5 * (raw_3d.shape[i] - 1.0), raw_3d.shape[i] * sp[i], out_len=coarse_shape[i])
+        _box_projection_weights(sub_in.shape[i], sp_in[i], 0.5 * (sub_in.shape[i] - 1.0), sub_in.shape[i] * sp_in[i], out_len=coarse_shape[i])
         for i in range(3)
     ]
-    sub = _resample_box_3d(raw_3d, coarse_weights, coarse_shape, fill_air=False)
+    sub = _resample_box_3d(sub_in, coarse_weights, coarse_shape, fill_air=False)
     eff_slope = float(slope) if (slope is not None and math.isfinite(slope) and float(slope) != 0.0) else 1.0
     eff_inter = float(inter) if (inter is not None and math.isfinite(inter)) else 0.0
     if eff_slope != 1.0 or eff_inter != 0.0:

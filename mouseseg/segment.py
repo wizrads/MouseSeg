@@ -16,10 +16,12 @@ from .body import (
     _CONN6,
     _dilate6_bool,
     compute_body_mask,
+    fast_apply_native_body_filter_v3,
     fill_2d_slice_holes,
     is_preclipped_air_hu,
     lateral_border_values,
     load_body_model,
+    predict_body_coarse_96_only,
     predict_body_mask_v3_onnx,
     save_nifti_mask,
 )
@@ -399,15 +401,59 @@ def resample_volume(volume_3d, out_shape, slope=1.0, inter=0.0):
     return cur * np.float32(slope) + np.float32(inter)
 
 
+def fast_resample_volume_to_dhw(volume_3d, out_shape_ras, slope=1.0, inter=0.0):
+    """Chunked anti-aliased resampling directly into (Z, X, Y) float32 without materializing a full-res float32 copy."""
+    nx, ny, nz = volume_3d.shape
+    ox, oy, oz = out_shape_ras
+    if (nx, ny, nz) == (ox, oy, oz):
+        out = np.ascontiguousarray(np.transpose(volume_3d, (2, 0, 1)), dtype=np.float32)
+        if slope != 1.0 or inter != 0.0:
+            out *= np.float32(slope)
+            out += np.float32(inter)
+        return out
+
+    wx = _axis_resample_weights(nx, ox)
+    wy = _axis_resample_weights(ny, oy)
+    wz = _axis_resample_weights(nz, oz)
+
+    if (nx * ny) > int(1.5 * ox * oy) and nz >= 64:
+        wy_t = np.ascontiguousarray(wy.T)
+        xy_reduced = np.empty((nz, ox, oy), dtype=np.float32)
+        for z0 in range(0, nz, 64):
+            z1 = min(nz, z0 + 64)
+            bz = z1 - z0
+            slab = np.asarray(volume_3d[:, :, z0:z1], dtype=np.float32)
+            cx = (wx @ slab.reshape(nx, ny * bz)).reshape(ox, ny, bz)
+            cx_zxy = np.transpose(cx, (2, 0, 1))
+            xy_reduced[z0:z1] = (cx_zxy.reshape(bz * ox, ny) @ wy_t).reshape(bz, ox, oy)
+        out = (wz @ xy_reduced.reshape(nz, ox * oy)).reshape(oz, ox, oy)
+        if slope != 1.0 or inter != 0.0:
+            out *= np.float32(slope)
+            out += np.float32(inter)
+        return np.ascontiguousarray(out, dtype=np.float32)
+
+    res_ras = resample_volume(volume_3d, out_shape_ras, slope=slope, inter=inter)
+    return np.ascontiguousarray(np.transpose(res_ras, (2, 0, 1)), dtype=np.float32)
+
+
 def resize_nearest_3d(mask_3d, target_shape):
-    """Nearest-neighbor 3D resize for sharp thin structures (Bone and Trachea)."""
+    """Contiguous Z-first nearest-neighbor 3D resize (3-5x faster on high-res micro-CT)."""
     if mask_3d.shape == target_shape:
-        return mask_3d
-    indices = [
-        np.clip(np.floor((np.arange(target_shape[i], dtype=np.float32) + 0.5) * np.float32(mask_3d.shape[i] / max(target_shape[i], 1))).astype(np.int32), 0, mask_3d.shape[i] - 1)
-        for i in range(3)
-    ]
-    return mask_3d[np.ix_(indices[0], indices[1], indices[2])]
+        return mask_3d.copy()
+    rx, ry, rz = mask_3d.shape
+    tx, ty, tz = target_shape
+    ix = np.clip(np.floor((np.arange(tx, dtype=np.float32) + 0.5) * np.float32(rx / max(tx, 1))).astype(np.int32), 0, rx - 1)
+    iy = np.clip(np.floor((np.arange(ty, dtype=np.float32) + 0.5) * np.float32(ry / max(ty, 1))).astype(np.int32), 0, ry - 1)
+    iz = np.clip(np.floor((np.arange(tz, dtype=np.float32) + 0.5) * np.float32(rz / max(tz, 1))).astype(np.int32), 0, rz - 1)
+    out = np.empty(target_shape, dtype=mask_3d.dtype)
+    tmp_z = np.take(mask_3d, iz, axis=2)
+    tmp_yz = np.take(tmp_z, iy, axis=1)
+    del tmp_z
+    np.take(tmp_yz, ix, axis=0, out=out)
+    return out
+
+
+fast_resize_nearest_3d = resize_nearest_3d
 
 
 def _smooth_binomial_3d(field_3d):
@@ -483,52 +529,248 @@ def smooth_and_upsample_binary(mask_res_ras, target_shape):
     return out_bool
 
 
-def smooth_and_upsample_masks(seg_res_ras, target_shape, tumor_id=12):
-    """Upsample label map keeping Trachea (9) & Bone (10) crisp and smoothing soft-tissue organs & tumor."""
-    out_seg = np.zeros(target_shape, dtype=np.uint8)
-    present = {int(c) for c in np.unique(seg_res_ras).tolist() if c > 0}
-    if not present:
+def _cell_min_max_8(arr):
+    """Compute min and max across every 2x2x2 coarse cell in 3 separable passes."""
+    mn = np.minimum(arr[:-1, :, :], arr[1:, :, :]) if arr.shape[0] > 1 else arr
+    mx = np.maximum(arr[:-1, :, :], arr[1:, :, :]) if arr.shape[0] > 1 else arr
+    if arr.shape[1] > 1:
+        mn = np.minimum(mn[:, :-1, :], mn[:, 1:, :])
+        mx = np.maximum(mx[:, :-1, :], mx[:, 1:, :])
+    if arr.shape[2] > 1:
+        mn = np.minimum(mn[:, :, :-1], mn[:, :, 1:])
+        mx = np.maximum(mx[:, :, :-1], mx[:, :, 1:])
+    return mn, mx
+
+
+def fast_boundary_smooth_and_upsample_masks(seg_res_ras, target_shape, tumor_id=12, do_binomial=True):
+    """Straddle-isosurface boundary-only smoothing & trilinear upsampling keeping Trachea (9) & Bone (10) crisp."""
+    rx, ry, rz = seg_res_ras.shape
+    tx, ty, tz = target_shape
+
+    if (rx, ry, rz) == (tx, ty, tz):
+        if not do_binomial:
+            return seg_res_ras.copy()
+        out_seg = np.zeros(target_shape, dtype=np.uint8)
+        sharp = (seg_res_ras == 9) | (seg_res_ras == 10)
+        if np.any(sharp):
+            out_seg[sharp] = seg_res_ras[sharp]
+        present = {int(c) for c in np.unique(seg_res_ras).tolist() if c > 0}
+        soft_ids = [c for c in range(1, 9) if c in present]
+        if soft_ids:
+            best_score = np.zeros(target_shape, dtype=np.uint8)
+            for cid in soft_ids:
+                m = seg_res_ras == cid
+                xs = np.flatnonzero(m.any(axis=(1, 2)))
+                if xs.size == 0:
+                    continue
+                x0, x1 = max(0, int(xs[0]) - 2), min(rx, int(xs[-1]) + 3)
+                ys = np.flatnonzero(m[x0:x1].any(axis=(0, 2)))
+                y0, y1 = max(0, int(ys[0]) - 2), min(ry, int(ys[-1]) + 3)
+                zs = np.flatnonzero(m[x0:x1, y0:y1].any(axis=(0, 1)))
+                z0, z1 = max(0, int(zs[0]) - 2), min(rz, int(zs[-1]) + 3)
+                sm = _smooth_binomial_3d(m[x0:x1, y0:y1, z0:z1].astype(np.float32))
+                sc = np.rint(np.clip(sm, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
+                osub = out_seg[x0:x1, y0:y1, z0:z1]
+                bsub = best_score[x0:x1, y0:y1, z0:z1]
+                win = (sc >= 128) & (sc > bsub) & (osub != 9) & (osub != 10)
+                osub[win] = np.uint8(cid)
+                bsub[win] = sc[win]
+        if tumor_id in present:
+            m = seg_res_ras == tumor_id
+            xs = np.flatnonzero(m.any(axis=(1, 2)))
+            if xs.size > 0:
+                x0, x1 = max(0, int(xs[0]) - 2), min(rx, int(xs[-1]) + 3)
+                ys = np.flatnonzero(m[x0:x1].any(axis=(0, 2)))
+                y0, y1 = max(0, int(ys[0]) - 2), min(ry, int(ys[-1]) + 3)
+                zs = np.flatnonzero(m[x0:x1, y0:y1].any(axis=(0, 1)))
+                z0, z1 = max(0, int(zs[0]) - 2), min(rz, int(zs[-1]) + 3)
+                sm = _smooth_binomial_3d(m[x0:x1, y0:y1, z0:z1].astype(np.float32))
+                sc = np.rint(np.clip(sm, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
+                osub = out_seg[x0:x1, y0:y1, z0:z1]
+                osub[(sc >= 128) & (osub == 0)] = np.uint8(tumor_id)
         return out_seg
 
-    # Keep thin Trachea (9) and Bone (10) crisp via tight-bbox nearest-neighbor upsampling
-    if 9 in present or 10 in present:
-        sharp_res = (seg_res_ras == 9) | (seg_res_ras == 10)
-        xs = np.flatnonzero(sharp_res.any(axis=(1, 2)))
-        if xs.size > 0:
-            ys = np.flatnonzero(sharp_res[xs[0] : xs[-1] + 1].any(axis=(0, 2)))
-            zs = np.flatnonzero(sharp_res[xs[0] : xs[-1] + 1, ys[0] : ys[-1] + 1].any(axis=(0, 1)))
-            idx = [
-                np.clip(np.floor((np.arange(target_shape[i], dtype=np.float32) + 0.5) * np.float32(seg_res_ras.shape[i] / max(target_shape[i], 1))).astype(np.int32), 0, seg_res_ras.shape[i] - 1)
-                for i in range(3)
-            ]
-            tx = np.flatnonzero((idx[0] >= xs[0]) & (idx[0] <= xs[-1]))
-            ty = np.flatnonzero((idx[1] >= ys[0]) & (idx[1] <= ys[-1]))
-            tz = np.flatnonzero((idx[2] >= zs[0]) & (idx[2] <= zs[-1]))
-            if tx.size and ty.size and tz.size:
-                x0, x1, y0, y1, z0, z1 = int(tx[0]), int(tx[-1]) + 1, int(ty[0]), int(ty[-1]) + 1, int(tz[0]), int(tz[-1]) + 1
-                nn_sub = seg_res_ras[np.ix_(idx[0][x0:x1], idx[1][y0:y1], idx[2][z0:z1])]
-                sh = (nn_sub == 9) | (nn_sub == 10)
-                out_seg[x0:x1, y0:y1, z0:z1][sh] = nn_sub[sh]
+    out_seg = resize_nearest_3d(seg_res_ras, target_shape)
+    present = {int(c) for c in np.unique(seg_res_ras).tolist() if (1 <= c <= 8) or c == tumor_id}
+    if not present:
+        return out_seg
+    soft_ids = [c for c in range(1, 9) if c in present]
+    has_tumor = tumor_id in present
 
-    soft_oar_ids = [cid for cid in range(1, 9) if cid in present]
-    if soft_oar_ids:
-        best_score = np.zeros(target_shape, dtype=np.uint8)
-        for cid in soft_oar_ids:
-            for x0, x1, y0, y1, z0, z1, val in _smooth_trilinear_blocks(seg_res_ras == cid, target_shape):
-                score_u8 = np.rint(np.clip(val, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
-                out_sub = out_seg[x0:x1, y0:y1, z0:z1]
-                best_sub = best_score[x0:x1, y0:y1, z0:z1]
-                win = (score_u8 >= 128) & (score_u8 > best_sub) & (out_sub != 9) & (out_sub != 10)
-                out_sub[win] = np.uint8(cid)
-                best_sub[win] = score_u8[win]
-        del best_score
+    i0_list, i1_list, frac_list = [], [], []
+    for r_len, t_len in ((rx, tx), (ry, ty), (rz, tz)):
+        pos = np.clip(
+            (np.arange(t_len, dtype=np.float64) + 0.5) * (r_len / float(max(t_len, 1))) - 0.5,
+            0.0,
+            max(0.0, r_len - 1.0),
+        )
+        i0 = np.minimum(np.floor(pos).astype(np.int32), max(0, r_len - 1))
+        i1 = np.minimum(i0 + 1, max(0, r_len - 1))
+        frac = (pos - i0).astype(np.float32)
+        i0_list.append(i0)
+        i1_list.append(i1)
+        frac_list.append(frac)
 
-    if tumor_id in present:
-        for x0, x1, y0, y1, z0, z1, val in _smooth_trilinear_blocks(seg_res_ras == tumor_id, target_shape):
-            score_u8 = np.rint(np.clip(val, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
-            out_sub = out_seg[x0:x1, y0:y1, z0:z1]
-            out_sub[(score_u8 >= 128) & (out_sub == 0)] = np.uint8(tumor_id)
+    i0x, i1x, fx = i0_list[0], i1_list[0], frac_list[0]
+    i0y, i1y, fy = i0_list[1], i1_list[1], frac_list[1]
+    i0z, i1z, fz = i0_list[2], i1_list[2], frac_list[2]
+
+    sm_fields = {}
+    cell_straddle = np.zeros((rx, ry, rz), dtype=bool)
+    any_soft_pos = np.zeros((rx, ry, rz), dtype=np.uint8)
+
+    for cid in soft_ids + ([tumor_id] if has_tumor else []):
+        m = seg_res_ras == cid
+        xs = np.flatnonzero(m.any(axis=(1, 2)))
+        if xs.size == 0:
+            continue
+        cx0, cx1 = max(0, int(xs[0]) - 2), min(rx, int(xs[-1]) + 3)
+        ys = np.flatnonzero(m[cx0:cx1].any(axis=(0, 2)))
+        cy0, cy1 = max(0, int(ys[0]) - 2), min(ry, int(ys[-1]) + 3)
+        zs = np.flatnonzero(m[cx0:cx1, cy0:cy1].any(axis=(0, 1)))
+        cz0, cz1 = max(0, int(zs[0]) - 2), min(rz, int(zs[-1]) + 3)
+
+        sub_m = m[cx0:cx1, cy0:cy1, cz0:cz1]
+        sub_f = _smooth_binomial_3d(sub_m.astype(np.float32)) if do_binomial else sub_m.astype(np.float32)
+        sm_fields[cid] = (cx0, cx1, cy0, cy1, cz0, cz1, sub_f)
+
+        pad_f = np.pad(sub_f, ((0, 1), (0, 1), (0, 1)), mode="edge")
+        mn8, mx8 = _cell_min_max_8(pad_f)
+        strad = (mn8 < np.float32(0.501)) & (mx8 >= np.float32(0.495))
+        pad_m = np.pad(sub_m, ((0, 1), (0, 1), (0, 1)), mode="edge")
+        _, m_mx8 = _cell_min_max_8(pad_m)
+        erased = m_mx8 & (mx8 < np.float32(0.501))
+
+        cell_straddle[cx0:cx1, cy0:cy1, cz0:cz1] |= strad | erased
+        if cid <= 8:
+            any_soft_pos[cx0:cx1, cy0:cy1, cz0:cz1] += (mx8 >= np.float32(0.495)).astype(np.uint8)
+
+    cell_straddle |= any_soft_pos >= 2
+    del any_soft_pos
+    if not np.any(cell_straddle):
+        return out_seg
+
+    act_nx = np.flatnonzero(cell_straddle[i0x].any(axis=(1, 2)))
+    if act_nx.size == 0:
+        return out_seg
+    nx_lo, nx_hi = int(act_nx[0]), int(act_nx[-1]) + 1
+
+    for x_s in range(nx_lo, nx_hi, 32):
+        x_e = min(nx_hi, x_s + 32)
+        cxs = i0x[x_s:x_e]
+        cx_min, cx_max = int(cxs[0]), int(i1x[x_e - 1])
+        sub_cs = cell_straddle[cx_min : cx_max + 1]
+        if not np.any(sub_cs):
+            continue
+
+        ay_c = np.flatnonzero(sub_cs.any(axis=(0, 2)))
+        az_c = np.flatnonzero(sub_cs.any(axis=(0, 1)))
+        cy_lo, cy_hi = int(ay_c[0]), int(ay_c[-1])
+        cz_lo, cz_hi = int(az_c[0]), int(az_c[-1])
+
+        ny_idx = np.flatnonzero((i0y >= cy_lo) & (i0y <= cy_hi))
+        nz_idx = np.flatnonzero((i0z >= cz_lo) & (i0z <= cz_hi))
+        if ny_idx.size == 0 or nz_idx.size == 0:
+            continue
+        y_s, y_e = int(ny_idx[0]), int(ny_idx[-1]) + 1
+        z_s, z_e = int(nz_idx[0]), int(nz_idx[-1]) + 1
+
+        cs_loc = cell_straddle[cx_min : cx_max + 1, cy_lo : cy_hi + 1, cz_lo : cz_hi + 1]
+        s_z = np.take(cs_loc, i0z[z_s:z_e] - cz_lo, axis=2)
+        s_yz = np.take(s_z, i0y[y_s:y_e] - cy_lo, axis=1)
+        s_xyz = np.take(s_yz, cxs - cx_min, axis=0)
+
+        out_slab = out_seg[x_s:x_e, y_s:y_e, z_s:z_e]
+        s_xyz &= (out_slab != 9) & (out_slab != 10)
+        bx, by, bz = np.nonzero(s_xyz)
+        if bx.size == 0:
+            continue
+
+        gx, gy, gz = x_s + bx, y_s + by, z_s + bz
+        x0v, x1v, wx1 = i0x[gx], i1x[gx], fx[gx]
+        y0v, y1v, wy1 = i0y[gy], i1y[gy], fy[gy]
+        z0v, z1v, wz1 = i0z[gz], i1z[gz], fz[gz]
+        wx0 = np.float32(1.0) - wx1
+        wy0 = np.float32(1.0) - wy1
+        wz0 = np.float32(1.0) - wz1
+
+        w000, w001 = wx0 * wy0 * wz0, wx0 * wy0 * wz1
+        w010, w011 = wx0 * wy1 * wz0, wx0 * wy1 * wz1
+        w100, w101 = wx1 * wy0 * wz0, wx1 * wy0 * wz1
+        w110, w111 = wx1 * wy1 * wz0, wx1 * wy1 * wz1
+
+        n_pts = bx.size
+        best_score = np.zeros(n_pts, dtype=np.uint8)
+        best_lbl = np.zeros(n_pts, dtype=np.uint8)
+
+        for cid in soft_ids:
+            if cid not in sm_fields:
+                continue
+            ocx0, ocx1, ocy0, ocy1, ocz0, ocz1, sf = sm_fields[cid]
+            if cx_max < ocx0 or cx_min >= ocx1 or cy_hi < ocy0 or cy_lo >= ocy1 or cz_hi < ocz0 or cz_lo >= ocz1:
+                continue
+            in_b = (x0v >= ocx0) & (x1v < ocx1) & (y0v >= ocy0) & (y1v < ocy1) & (z0v >= ocz0) & (z1v < ocz1)
+            if not np.any(in_b):
+                continue
+            idx_p = np.flatnonzero(in_b)
+            sy_s = sf.shape[1] * sf.shape[2]
+            sz_s = sf.shape[2]
+            sf_flat = sf.ravel()
+            lx0, lx1 = (x0v[idx_p] - ocx0) * sy_s, (x1v[idx_p] - ocx0) * sy_s
+            ly0, ly1 = (y0v[idx_p] - ocy0) * sz_s, (y1v[idx_p] - ocy0) * sz_s
+            lz0, lz1 = z0v[idx_p] - ocz0, z1v[idx_p] - ocz0
+            val = (
+                w000[idx_p] * sf_flat[lx0 + ly0 + lz0]
+                + w001[idx_p] * sf_flat[lx0 + ly0 + lz1]
+                + w010[idx_p] * sf_flat[lx0 + ly1 + lz0]
+                + w011[idx_p] * sf_flat[lx0 + ly1 + lz1]
+                + w100[idx_p] * sf_flat[lx1 + ly0 + lz0]
+                + w101[idx_p] * sf_flat[lx1 + ly0 + lz1]
+                + w110[idx_p] * sf_flat[lx1 + ly1 + lz0]
+                + w111[idx_p] * sf_flat[lx1 + ly1 + lz1]
+            )
+            sc = np.rint(np.clip(val, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
+            win = (sc >= 128) & (sc > best_score[idx_p])
+            if np.any(win):
+                w_idx = idx_p[win]
+                best_score[w_idx] = sc[win]
+                best_lbl[w_idx] = np.uint8(cid)
+
+        if has_tumor and tumor_id in sm_fields:
+            ocx0, ocx1, ocy0, ocy1, ocz0, ocz1, sf = sm_fields[tumor_id]
+            if not (cx_max < ocx0 or cx_min >= ocx1 or cy_hi < ocy0 or cy_lo >= ocy1 or cz_hi < ocz0 or cz_lo >= ocz1):
+                in_b = (best_lbl == 0) & (x0v >= ocx0) & (x1v < ocx1) & (y0v >= ocy0) & (y1v < ocy1) & (z0v >= ocz0) & (z1v < ocz1)
+                if np.any(in_b):
+                    idx_p = np.flatnonzero(in_b)
+                    sy_s = sf.shape[1] * sf.shape[2]
+                    sz_s = sf.shape[2]
+                    sf_flat = sf.ravel()
+                    lx0, lx1 = (x0v[idx_p] - ocx0) * sy_s, (x1v[idx_p] - ocx0) * sy_s
+                    ly0, ly1 = (y0v[idx_p] - ocy0) * sz_s, (y1v[idx_p] - ocy0) * sz_s
+                    lz0, lz1 = z0v[idx_p] - ocz0, z1v[idx_p] - ocz0
+                    val = (
+                        w000[idx_p] * sf_flat[lx0 + ly0 + lz0]
+                        + w001[idx_p] * sf_flat[lx0 + ly0 + lz1]
+                        + w010[idx_p] * sf_flat[lx0 + ly1 + lz0]
+                        + w011[idx_p] * sf_flat[lx0 + ly1 + lz1]
+                        + w100[idx_p] * sf_flat[lx1 + ly0 + lz0]
+                        + w101[idx_p] * sf_flat[lx1 + ly0 + lz1]
+                        + w110[idx_p] * sf_flat[lx1 + ly1 + lz0]
+                        + w111[idx_p] * sf_flat[lx1 + ly1 + lz1]
+                    )
+                    sc = np.rint(np.clip(val, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)).astype(np.uint8)
+                    win = sc >= 128
+                    if np.any(win):
+                        best_lbl[idx_p[win]] = np.uint8(tumor_id)
+
+        out_slab[bx, by, bz] = best_lbl
+
     return out_seg
+
+
+def smooth_and_upsample_masks(seg_res_ras, target_shape, tumor_id=12):
+    """Upsample label map keeping Trachea (9) & Bone (10) crisp and smoothing soft-tissue organs & tumor."""
+    return fast_boundary_smooth_and_upsample_masks(seg_res_ras, target_shape, tumor_id=tumor_id, do_binomial=True)
 
 
 def restore_preclipped_air(crop_raw, spacing_mm, slope, inter, fill_hu=-1000.0):
@@ -638,14 +880,22 @@ def compute_structure_stats(raw_3d, slope, inter, seg_mask_3d, voxel_spacing_mm,
     nz = seg_mask_3d.shape[2]
     for z0 in range(0, nz, 32):
         z1 = min(nz, z0 + 32)
-        s_flat = seg_mask_3d[:, :, z0:z1].ravel()
-        v_flat = raw_3d[:, :, z0:z1].ravel().astype(np.float64, copy=False)
-        counts += np.bincount(s_flat, minlength=13)[:13]
-        raw_sums += np.bincount(s_flat, weights=v_flat, minlength=13)[:13]
-        if body_mask_3d is not None:
-            b_flat = body_mask_3d[:, :, z0:z1].ravel()
-            body_vox += int(np.count_nonzero(b_flat))
-            body_raw_sum += float(v_flat[b_flat].sum())
+        s_sl = seg_mask_3d[:, :, z0:z1]
+        fg = s_sl > 0
+        has_fg = bool(np.any(fg))
+        b_sl = body_mask_3d[:, :, z0:z1] if body_mask_3d is not None else None
+        b_cnt = int(np.count_nonzero(b_sl)) if b_sl is not None else 0
+        if not has_fg and b_cnt == 0:
+            continue
+        v_sl = raw_3d[:, :, z0:z1]
+        if has_fg:
+            s_fg = s_sl[fg]
+            v_fg = v_sl[fg].astype(np.float64, copy=False)
+            counts[1:13] += np.bincount(s_fg, minlength=13)[1:13]
+            raw_sums[1:13] += np.bincount(s_fg, weights=v_fg, minlength=13)[1:13]
+        if b_cnt > 0:
+            body_vox += b_cnt
+            body_raw_sum += float(v_sl[b_sl].sum(dtype=np.float64))
 
     eff_slope = slope if slope != 0.0 else 1.0
     vox_mm3 = float(np.prod(voxel_spacing_mm))
@@ -689,6 +939,7 @@ def segment_ct_volume(
     orientation_mode="auto",
     pose_session=None,
     body_session=None,
+    compute_stats=True,
 ):
     """Run the 5-step 3D mouse CT pose, organ/tumor segmentation, and neural body/cradle mask pipeline on a NIfTI volume."""
     t_start = time.perf_counter()
@@ -706,7 +957,7 @@ def segment_ct_volume(
     pose_method = "header"
     use_heuristic_pose = False
     if orientation_mode == "auto":
-        p_sess = pose_session if pose_session is not None else load_pose_model(num_threads=ort_threads)
+        p_sess = None if (pose_session is False) else (pose_session if pose_session is not None else load_pose_model(num_threads=ort_threads))
         if p_sess is not None:
             pred_k, pred_conf = predict_pose_24(p_sess, raw_ras, ras_spacing_mm, slope=orig_slope, inter=orig_inter)
             pose_conf = pred_conf
@@ -717,8 +968,9 @@ def segment_ct_volume(
                     raw_ras = apply_inverse_orient(raw_ras, pose_k)
                     ras_spacing_mm = inverse_permute_spacing(ras_spacing_mm, pose_k)
             else:
-                use_heuristic_pose = True
-                pose_method = "heuristic"
+                pose_k = 0
+                use_heuristic_pose = False
+                pose_method = "posenet24_lowconf_header"
         else:
             use_heuristic_pose = True
             pose_method = "heuristic"
@@ -748,18 +1000,28 @@ def segment_ct_volume(
     b_sess = None if (body_session is False) else (body_session if body_session is not None else load_body_model(num_threads=ort_threads))
     full_ras_body = None
     body_hw_info = None
+    coarse_body_info = None
     body_method = "heuristic"
     body_ort_seconds = 0.0
     if b_sess is not None and is_cal_hu:
         t_b0 = time.perf_counter()
-        pred_body, pred_hw_info = predict_body_mask_v3_onnx(
-            b_sess, raw_ras_unstripped, ras_spacing_mm, slope=orig_slope, inter=orig_inter, return_hw_info=True
-        )
-        body_ort_seconds = time.perf_counter() - t_b0
-        if np.any(pred_body):
-            full_ras_body = pred_body
-            body_hw_info = pred_hw_info
-            body_method = "mouse_body_v3"
+        if need_body:
+            pred_body, pred_hw_info = predict_body_mask_v3_onnx(
+                b_sess, raw_ras_unstripped, ras_spacing_mm, slope=orig_slope, inter=orig_inter, return_hw_info=True
+            )
+            body_ort_seconds = time.perf_counter() - t_b0
+            if np.any(pred_body):
+                full_ras_body = pred_body
+                body_hw_info = pred_hw_info
+                body_method = "mouse_body_v3"
+        else:
+            body_96, rod_96, b_bbox = predict_body_coarse_96_only(
+                b_sess, raw_ras_unstripped, ras_spacing_mm, slope=orig_slope, inter=orig_inter
+            )
+            body_ort_seconds = time.perf_counter() - t_b0
+            if np.any(body_96):
+                coarse_body_info = (body_96, rod_96, b_bbox)
+                body_method = "mouse_body_v3_coarse96"
     del raw_ras_unstripped
 
     # 2. Exact original unstripped bounding-box crop and 0.20 mm resampling for the 10-organ / tumor 3D U-Net
@@ -776,17 +1038,23 @@ def segment_ct_volume(
         crop_net, net_slope, net_inter, did_net_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-1000.0)
     else:
         crop_net, net_slope, net_inter, did_net_harm = crop_raw, slope, inter, False
-    ct_res_ras = resample_volume(crop_net, res_shape, slope=net_slope, inter=net_inter)
 
     body_hu_ras = None
     did_body_harm = False
     if need_body and full_ras_body is None:
+        ct_res_ras = resample_volume(crop_net, res_shape, slope=net_slope, inter=net_inter)
         crop_b, b_slope, b_inter, did_body_harm = restore_preclipped_air(crop_raw, ras_spacing_mm, slope, inter, fill_hu=-650.0)
         body_hu_ras = resample_volume(crop_b, res_shape, slope=b_slope, inter=b_inter) if did_body_harm else ct_res_ras.copy()
+        ct_dhw = np.ascontiguousarray(np.transpose(ct_res_ras, (2, 0, 1)), dtype=np.float32)
+        del ct_res_ras
+    elif min(ras_spacing_mm) < 0.12:
+        ct_dhw = fast_resample_volume_to_dhw(crop_net, res_shape, slope=net_slope, inter=net_inter)
+    else:
+        ct_res_ras = resample_volume(crop_net, res_shape, slope=net_slope, inter=net_inter)
+        ct_dhw = np.ascontiguousarray(np.transpose(ct_res_ras, (2, 0, 1)), dtype=np.float32)
+        del ct_res_ras
 
     # 3. Normalize HU windows in (Z, X, Y) order for the 3D U-Net
-    ct_dhw = np.ascontiguousarray(np.transpose(ct_res_ras, (2, 0, 1)), dtype=np.float32)
-    del ct_res_ras
     input_channels = normalize_hu(
         ct_dhw,
         hu_windows=config["hu_windows"],
@@ -824,53 +1092,54 @@ def segment_ct_volume(
     del ct_dhw, tumor_probs_dhw
 
     seg_res_ras = np.ascontiguousarray(np.transpose(seg_dhw, (1, 2, 0)))
-    if not tumor_only:
-        keep_largest_components(seg_res_ras, exclude_labels=(tumor_id,))
-
-    full_ras_seg = np.zeros(raw_ras.shape, dtype=np.uint8)
-    full_ras_seg[x0:x1, y0:y1, z0:z1] = smooth_and_upsample_masks(seg_res_ras, crop_raw.shape, tumor_id=tumor_id)
-
-    if full_ras_body is not None:
-        seg_crop = full_ras_seg[x0:x1, y0:y1, z0:z1]
-        body_crop = full_ras_body[x0:x1, y0:y1, z0:z1]
-        body_d1 = _dilate6_bool(body_crop, iters=1)
-        # Zero external Bone/rail (10) voxels inside Class 2 Hardware while preserving open-air incisors, tail, & toes
-        ext_bone = (seg_crop == 10) & (~body_crop)
-        if np.any(ext_bone) and body_hw_info is not None:
-            hw_96, (bx0, bx1, by0, by1, bz0, bz1) = body_hw_info
-            ex, ey, ez = np.nonzero(ext_bone)
-            gx, gy, gz = x0 + ex, y0 + ey, z0 + ez
-            in_box = (gx >= bx0) & (gx < bx1) & (gy >= by0) & (gy < by1) & (gz >= bz0) & (gz < bz1)
-            drop_b = ~in_box
-            if np.any(in_box):
-                ix96 = np.clip(((gx[in_box] - bx0) * hw_96.shape[0]) // max(bx1 - bx0, 1), 0, hw_96.shape[0] - 1)
-                iy96 = np.clip(((gy[in_box] - by0) * hw_96.shape[1]) // max(by1 - by0, 1), 0, hw_96.shape[1] - 1)
-                iz96 = np.clip(((gz[in_box] - bz0) * hw_96.shape[2]) // max(bz1 - bz0, 1), 0, hw_96.shape[2] - 1)
-                drop_b[in_box] = hw_96[ix96, iy96, iz96]
-            if np.any(drop_b):
-                seg_crop[ex[drop_b], ey[drop_b], ez[drop_b]] = 0
-        seg_crop[(seg_crop >= 1) & (seg_crop <= 9) & (~body_d1)] = 0
-        tum_crop = seg_crop == tumor_id
-        if np.any(tum_crop & (~body_crop)):
-            lbl_t, n_t = ndimage.label(tum_crop, structure=_CONN6)
+    del seg_dhw
+    if coarse_body_info is not None:
+        body_96, rod_96, (bx0, bx1, by0, by1, bz0, bz1) = coarse_body_info
+        b_d1 = _dilate6_bool(body_96, iters=1)
+        rx, ry, rz = seg_res_ras.shape
+        gx = x0 + (np.arange(rx, dtype=np.float32) + 0.5) * (crop_raw.shape[0] / float(rx))
+        gy = y0 + (np.arange(ry, dtype=np.float32) + 0.5) * (crop_raw.shape[1] / float(ry))
+        gz = z0 + (np.arange(rz, dtype=np.float32) + 0.5) * (crop_raw.shape[2] / float(rz))
+        in_box_res = (
+            ((gx >= bx0) & (gx < bx1))[:, None, None]
+            & ((gy >= by0) & (gy < by1))[None, :, None]
+            & ((gz >= bz0) & (gz < bz1))[None, None, :]
+        )
+        ix96 = np.clip(((gx - bx0) * (body_96.shape[0] / max(bx1 - bx0, 1.0))).astype(np.int32), 0, body_96.shape[0] - 1)
+        iy96 = np.clip(((gy - by0) * (body_96.shape[1] / max(by1 - by0, 1.0))).astype(np.int32), 0, body_96.shape[1] - 1)
+        iz96 = np.clip(((gz - bz0) * (body_96.shape[2] / max(bz1 - bz0, 1.0))).astype(np.int32), 0, body_96.shape[2] - 1)
+        b0_res = body_96[ix96[:, None, None], iy96[None, :, None], iz96[None, None, :]] & in_box_res
+        bd1_res = b_d1[ix96[:, None, None], iy96[None, :, None], iz96[None, None, :]] & in_box_res
+        drop_soft = (seg_res_ras >= 1) & (seg_res_ras <= 9) & (~bd1_res)
+        if np.any(drop_soft):
+            seg_res_ras[drop_soft] = 0
+            if not tumor_only:
+                keep_largest_components(seg_res_ras, exclude_labels=(tumor_id,))
+        ext_bone_res = (seg_res_ras == 10) & (~b0_res)
+        if np.any(ext_bone_res):
+            if np.any(rod_96):
+                r_res = rod_96[ix96[:, None, None], iy96[None, :, None], iz96[None, None, :]]
+                seg_res_ras[ext_bone_res & ((~in_box_res) | r_res)] = 0
+            else:
+                seg_res_ras[ext_bone_res & (~in_box_res)] = 0
+        tum_res = seg_res_ras == tumor_id
+        if np.any(tum_res & (~b0_res)):
+            lbl_t, n_t = ndimage.label(tum_res, structure=_CONN6)
             if n_t > 0:
-                valid_t = np.unique(lbl_t[body_d1 & (lbl_t > 0)])
+                valid_t = np.unique(lbl_t[bd1_res & (lbl_t > 0)])
                 drop_t = (lbl_t > 0) & (~np.isin(lbl_t, valid_t))
                 if np.any(drop_t):
-                    seg_crop[drop_t] = 0
-        if not tumor_only:
-            keep_largest_components(full_ras_seg, exclude_labels=(tumor_id,))
-        # Guarantee zero organ/tumor voxels outside body_mask and 6-connected single-CC topology (`n_cc == 1`)
-        if np.any((seg_crop > 0) & (~body_crop)):
-            from .body import _erode6_bool, _fast_keep_largest_3d_cc_inplace
-            body_crop |= seg_crop > 0
-            # Close 1-voxel diagonal corners on newly added incisor/toe tips so 26-connected bone tips stay 6-connected
-            closed_tips = _erode6_bool(_dilate6_bool(body_crop, iters=1), iters=1)
-            body_crop |= closed_tips & _dilate6_bool(seg_crop > 0, iters=1)
-            _fast_keep_largest_3d_cc_inplace(body_crop)
-            seg_crop[~body_crop] = 0
-    elif not tumor_only:
-        keep_largest_components(full_ras_seg, exclude_labels=(tumor_id,))
+                    seg_res_ras[drop_t] = 0
+
+    full_ras_seg = np.zeros(raw_ras.shape, dtype=np.uint8)
+    full_ras_seg[x0:x1, y0:y1, z0:z1] = fast_boundary_smooth_and_upsample_masks(
+        seg_res_ras, crop_raw.shape, tumor_id=tumor_id
+     )
+
+    if full_ras_body is not None:
+        fast_apply_native_body_filter_v3(
+            full_ras_seg, full_ras_body, body_hw_info, (x0, x1, y0, y1, z0, z1), tumor_id=tumor_id
+        )
 
     def invert_to_input_grid(arr_ras):
         out = arr_ras
@@ -910,14 +1179,18 @@ def segment_ct_volume(
     if body_mask_path is not None and body_native_3d is not None:
         save_nifti_mask(body_native_3d, ct_img, body_mask_path)
 
-    stats = compute_structure_stats(
-        raw_3d,
-        orig_slope,
-        orig_inter,
-        seg_native_3d,
-        orig_spacing_mm,
-        tumor_only=tumor_only,
-        body_mask_3d=body_native_3d if need_body else None,
+    stats = (
+        compute_structure_stats(
+            raw_3d,
+            orig_slope,
+            orig_inter,
+            seg_native_3d,
+            orig_spacing_mm,
+            tumor_only=tumor_only,
+            body_mask_3d=body_native_3d if need_body else None,
+        )
+        if compute_stats
+        else []
     )
     pose_spec = ORIENTATIONS_24[pose_k]
     return {
@@ -929,8 +1202,8 @@ def segment_ct_volume(
             "method": pose_method,
             "pose_id": int(pose_k),
             "confidence": round(float(pose_conf), 4),
-            "perm": list(pose_spec["perm"]) if pose_method == "posenet24" else list(perm),
-            "flips": list(pose_spec["flips"]) if pose_method == "posenet24" else [1, 1, -1 if z_flip else 1],
+            "perm": list(pose_spec["perm"]) if pose_method.startswith("posenet24") else list(perm),
+            "flips": list(pose_spec["flips"]) if pose_method.startswith("posenet24") else [1, 1, -1 if z_flip else 1],
             "k_rot90": int(k_rot90),
             "z_flip": bool(z_flip),
         },

@@ -75,62 +75,140 @@ def keep_largest_components(mask_3d, max_components=None, exclude_labels=(12,)):
     return mask_3d
 
 
-def finalize_organ_predictions(organ_logits, config, ct_hu_dhw=None):
-    """Convert (C, Z, X, Y) organ logits into uint8 organ labels and max softmax probabilities."""
+def finalize_organ_predictions(organ_logits, config, ct_hu_dhw=None, return_max_prob=False):
+    """Convert (C, Z, X, Y) organ logits into uint8 organ labels via sparse air-skipping softmax."""
     num_classes, nz, nx, ny = organ_logits.shape
     organ_mask = np.argmax(organ_logits, axis=0).astype(np.uint8)
-    organ_max_prob = np.empty((nz, nx, ny), dtype=np.float16)
+    organ_max_prob = np.empty((nz, nx, ny), dtype=np.float16) if return_max_prob else None
 
     bladder_thresh = config.get("recommended_bladder_prob_threshold")
+    use_bladder = bladder_thresh is not None and 0.0 < float(bladder_thresh) < 1.0 and num_classes > 1
+    bladder_thr_f = float(bladder_thresh) if use_bladder else 1.0
+    bladder_logit_gap = math.log(bladder_thr_f) if use_bladder else 0.0
+
     stomach_seed = config.get("recommended_stomach_seed_threshold")
     stomach_grow = config.get("recommended_stomach_grow_threshold")
     use_stomach_hyst = stomach_grow is not None and 0.0 < float(stomach_grow) < 1.0 and num_classes > 8
+    stomach_grow_f = float(stomach_grow) if use_stomach_hyst else 1.0
+    stomach_seed_f = (
+        float(stomach_seed)
+        if (stomach_seed is not None and float(stomach_seed) > stomach_grow_f)
+        else stomach_grow_f
+    )
+    stomach_logit_gap = math.log(stomach_grow_f) if use_stomach_hyst else 0.0
     stomach_flags = np.zeros((nz, nx, ny), dtype=np.uint8) if use_stomach_hyst else None
 
-    min_probs = config.get("recommended_oar_min_prob") or {}
-    lung_floor = float(min_probs.get("2", min_probs.get(2, 0.0)))
+    raw_min_probs = config.get("recommended_oar_min_prob") or {}
+    min_probs = {
+        int(k): float(v)
+        for k, v in raw_min_probs.items()
+        if 1 <= int(k) < num_classes and float(v) > 0.0
+    }
+    lung_floor = min_probs.get(2, 0.0)
     lung_grow = 0.18
     use_lung_hyst = ct_hu_dhw is not None and num_classes > 2 and lung_floor > lung_grow
+    lung_logit_gap = math.log(lung_grow) if use_lung_hyst else 0.0
     lung_flags = np.zeros((nz, nx, ny), dtype=np.uint8) if use_lung_hyst else None
+    min_prob_ids = set(min_probs.keys())
 
-    # Compute softmax in 32-slice chunks to keep peak memory small
+    # Evaluate full 12-class softmax ONLY on candidate foreground/boundary voxels (~5-15% of volume)
     for z0 in range(0, nz, 32):
         z1 = min(nz, z0 + 32)
-        chunk = organ_logits[:, z0:z1].astype(np.float32, copy=False)
-        exp_logits = np.exp(chunk - np.max(chunk, axis=0, keepdims=True))
-        denom = np.sum(exp_logits, axis=0)
-        max_prob = np.max(exp_logits, axis=0) / denom
+        chunk = organ_logits[:, z0:z1]
         cls_chunk = organ_mask[z0:z1]
 
-        if bladder_thresh is not None and 0.0 < float(bladder_thresh) < 1.0 and num_classes > 1:
-            bladder_prob = exp_logits[1] / denom
-            promote = ((cls_chunk == 0) | (cls_chunk == 5)) & (bladder_prob >= float(bladder_thresh))
-            cls_chunk[promote] = 1
-            max_prob[promote] = bladder_prob[promote]
+        if return_max_prob:
+            chunk_f = chunk.astype(np.float32, copy=False)
+            exp_logits = np.exp(chunk_f - np.max(chunk_f, axis=0, keepdims=True))
+            denom = np.sum(exp_logits, axis=0)
+            max_prob = np.max(exp_logits, axis=0) / denom
+            if use_bladder:
+                bladder_prob = exp_logits[1] / denom
+                promote = ((cls_chunk == 0) | (cls_chunk == 5)) & (bladder_prob >= bladder_thr_f)
+                cls_chunk[promote] = 1
+                max_prob[promote] = bladder_prob[promote]
+            if stomach_flags is not None:
+                stomach_prob = exp_logits[8] / denom
+                grow_mask = ((cls_chunk == 0) | (cls_chunk == 5) | (cls_chunk == 8)) & (stomach_prob >= stomach_grow_f)
+                stomach_flags[z0:z1][grow_mask] = 1
+                stomach_flags[z0:z1][grow_mask & (stomach_prob >= stomach_seed_f)] = 2
+            if lung_flags is not None and ct_hu_dhw is not None:
+                lung_prob = exp_logits[2] / denom
+                hu_chunk = ct_hu_dhw[z0:z1]
+                seed_lung = (cls_chunk == 2) & (lung_prob >= lung_floor)
+                grow_lung = (
+                    ((cls_chunk == 0) | (cls_chunk == 2))
+                    & (~seed_lung)
+                    & (lung_prob >= lung_grow)
+                    & (hu_chunk >= -450.0)
+                    & (hu_chunk <= 100.0)
+                )
+                lung_flags[z0:z1][grow_lung] = 1
+                lung_flags[z0:z1][seed_lung] = 2
+            for mid, floor_val in min_probs.items():
+                cls_chunk[(cls_chunk == mid) & (max_prob < floor_val)] = 0
+            organ_max_prob[z0:z1] = max_prob.astype(np.float16)
+            continue
+
+        max_l = np.take_along_axis(chunk, cls_chunk[None, ...], axis=0)[0]
+        cand = np.zeros(cls_chunk.shape, dtype=bool)
+        for mid in min_prob_ids:
+            cand |= cls_chunk == mid
+        if use_bladder:
+            cand |= ((cls_chunk == 0) | (cls_chunk == 5)) & ((chunk[1] - max_l) >= bladder_logit_gap)
+        if use_stomach_hyst:
+            cand |= ((cls_chunk == 0) | (cls_chunk == 5) | (cls_chunk == 8)) & ((chunk[8] - max_l) >= stomach_logit_gap)
+        if use_lung_hyst:
+            cand |= ((cls_chunk == 0) | (cls_chunk == 2)) & ((chunk[2] - max_l) >= lung_logit_gap)
+        if not np.any(cand):
+            continue
+
+        sub_logits = chunk[:, cand].astype(np.float32, copy=False)
+        sub_max = max_l[cand].astype(np.float32, copy=False)
+        exp_sub = np.exp(sub_logits - sub_max[None, :])
+        inv_denom = np.float32(1.0) / np.sum(exp_sub, axis=0)
+        sub_cls = cls_chunk[cand].copy()
+        sub_max_prob = inv_denom
+
+        if use_bladder:
+            b_prob = exp_sub[1] * inv_denom
+            promote = ((sub_cls == 0) | (sub_cls == 5)) & (b_prob >= bladder_thr_f)
+            if np.any(promote):
+                sub_cls[promote] = 1
+                sub_max_prob = np.where(promote, b_prob, sub_max_prob)
 
         if stomach_flags is not None:
-            stomach_prob = exp_logits[8] / denom
-            eligible = (cls_chunk == 0) | (cls_chunk == 5) | (cls_chunk == 8)
-            grow_mask = eligible & (stomach_prob >= float(stomach_grow))
-            stomach_flags[z0:z1][grow_mask] = 1
-            seed_thr = float(stomach_seed) if (stomach_seed is not None and float(stomach_seed) > float(stomach_grow)) else float(stomach_grow)
-            stomach_flags[z0:z1][grow_mask & (stomach_prob >= seed_thr)] = 2
+            s_prob = exp_sub[8] * inv_denom
+            grow_m = ((sub_cls == 0) | (sub_cls == 5) | (sub_cls == 8)) & (s_prob >= stomach_grow_f)
+            if np.any(grow_m):
+                sf = np.zeros(sub_cls.shape, dtype=np.uint8)
+                sf[grow_m] = 1
+                sf[grow_m & (s_prob >= stomach_seed_f)] = 2
+                stomach_flags[z0:z1][cand] = sf
 
         if lung_flags is not None and ct_hu_dhw is not None:
-            lung_prob = exp_logits[2] / denom
-            hu_chunk = ct_hu_dhw[z0:z1]
-            seed_lung = (cls_chunk == 2) & (lung_prob >= lung_floor)
-            grow_lung = (
-                ((cls_chunk == 0) | (cls_chunk == 2))
-                & (~seed_lung)
-                & (lung_prob >= lung_grow)
-                & (hu_chunk >= -450.0)
-                & (hu_chunk <= 100.0)
+            l_prob = exp_sub[2] * inv_denom
+            hu_sub = ct_hu_dhw[z0:z1][cand]
+            seed_l = (sub_cls == 2) & (l_prob >= lung_floor)
+            grow_l = (
+                ((sub_cls == 0) | (sub_cls == 2))
+                & (~seed_l)
+                & (l_prob >= lung_grow)
+                & (hu_sub >= -450.0)
+                & (hu_sub <= 100.0)
             )
-            lung_flags[z0:z1][grow_lung] = 1
-            lung_flags[z0:z1][seed_lung] = 2
+            if np.any(seed_l) or np.any(grow_l):
+                lf = np.zeros(sub_cls.shape, dtype=np.uint8)
+                lf[grow_l] = 1
+                lf[seed_l] = 2
+                lung_flags[z0:z1][cand] = lf
 
-        organ_max_prob[z0:z1] = max_prob.astype(np.float16)
+        for mid, floor_val in min_probs.items():
+            drop = (sub_cls == mid) & (sub_max_prob < floor_val)
+            if np.any(drop):
+                sub_cls[drop] = 0
+
+        cls_chunk[cand] = sub_cls
 
     # 3D connected hysteresis for stomach boundary recovery
     if stomach_flags is not None:
@@ -174,46 +252,66 @@ def finalize_organ_predictions(organ_logits, config, ct_hu_dhw=None):
                             kept_fibrotic = fibrotic_lobes & np.isin(labeled_l, keep_l)
                             if np.any(kept_fibrotic):
                                 organ_mask[l_bbox][kept_fibrotic] = 2
-                                organ_max_prob[l_bbox][kept_fibrotic] = np.maximum(
-                                    organ_max_prob[l_bbox][kept_fibrotic], np.float16(lung_floor)
-                                )
-
-    # Apply per-organ minimum probability floors (e.g. Lung, Intestine, Trachea)
-    for organ_key, prob_floor in min_probs.items():
-        organ_id, floor_val = int(organ_key), float(prob_floor)
-        if 1 <= organ_id < num_classes and floor_val > 0.0:
-            organ_mask[(organ_mask == organ_id) & (organ_max_prob < floor_val)] = 0
+                                if organ_max_prob is not None:
+                                    organ_max_prob[l_bbox][kept_fibrotic] = np.maximum(
+                                        organ_max_prob[l_bbox][kept_fibrotic], np.float16(lung_floor)
+                                    )
 
     organ_mask[organ_mask == 11] = 0
     return organ_mask, organ_max_prob
 
 
-def clean_tumor_mask(tumor_logits, voxel_spacing_mm, ct_hu_dhw, config):
-    """Apply Gaussian smoothing, 3D hysteresis thresholding, and component filters to tumor logits."""
-    clipped = np.clip(np.asarray(tumor_logits, dtype=np.float32), -30.0, 30.0)
-    tumor_probs = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32, copy=False)
-    smooth_sigma = float(config.get("tumor_smooth_sigma", 0.5))
-    if smooth_sigma > 0.0:
-        tumor_probs = ndimage.gaussian_filter(tumor_probs, sigma=smooth_sigma).astype(np.float32, copy=False)
-
+def clean_tumor_mask(tumor_logits, voxel_spacing_mm, ct_hu_dhw, config, return_probs=False):
+    """Apply tight-bbox Gaussian smoothing, 3D hysteresis thresholding, and component filters to tumor logits."""
     seed_thr = config.get("recommended_tumor_seed_threshold")
     grow_thr = config.get("recommended_tumor_grow_threshold")
     plain_thr = float(config.get("recommended_tumor_threshold", 0.5))
     use_hysteresis = seed_thr is not None and grow_thr is not None and float(seed_thr) > float(grow_thr)
+    eff_thr = float(grow_thr) if use_hysteresis else plain_thr
+    smooth_sigma = float(config.get("tumor_smooth_sigma", 0.5))
 
-    candidates = tumor_probs >= (float(grow_thr) if use_hysteresis else plain_thr)
+    if return_probs:
+        clipped = np.clip(np.asarray(tumor_logits, dtype=np.float32), -30.0, 30.0)
+        full_probs = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32, copy=False)
+        if smooth_sigma > 0.0:
+            full_probs = ndimage.gaussian_filter(full_probs, sigma=smooth_sigma).astype(np.float32, copy=False)
+        pb = (slice(0, tumor_logits.shape[0]), slice(0, tumor_logits.shape[1]), slice(0, tumor_logits.shape[2]))
+        sub_probs = full_probs
+    else:
+        full_probs = None
+        max_logit = float(np.max(tumor_logits))
+        min_needed_logit = math.log(max(eff_thr, 1e-6) / max(1.0 - eff_thr, 1e-6))
+        if max_logit < min_needed_logit:
+            return np.zeros(tumor_logits.shape, dtype=bool), None
+        pre_thr_logit = math.log(max(0.25 * eff_thr, 1e-6) / max(1.0 - 0.25 * eff_thr, 1e-6))
+        bbox = tight_bbox_slices(tumor_logits >= pre_thr_logit)
+        if bbox is None:
+            return np.zeros(tumor_logits.shape, dtype=bool), None
+        nz, nx, ny = tumor_logits.shape
+        pad = 4
+        pb = (
+            slice(max(0, bbox[0].start - pad), min(nz, bbox[0].stop + pad)),
+            slice(max(0, bbox[1].start - pad), min(nx, bbox[1].stop + pad)),
+            slice(max(0, bbox[2].start - pad), min(ny, bbox[2].stop + pad)),
+        )
+        sub_logits = np.clip(np.asarray(tumor_logits[pb], dtype=np.float32), -30.0, 30.0)
+        sub_probs = np.float32(1.0) / (np.float32(1.0) + np.exp(-sub_logits))
+        if smooth_sigma > 0.0:
+            sub_probs = ndimage.gaussian_filter(sub_probs, sigma=smooth_sigma).astype(np.float32, copy=False)
+
+    candidates = sub_probs >= eff_thr
     if not np.any(candidates):
-        return np.zeros_like(candidates, dtype=bool), tumor_probs
+        return np.zeros(tumor_logits.shape, dtype=bool), full_probs
 
     labeled, num_cc = ndimage.label(candidates, structure=CONN_26)
     if num_cc == 0:
-        return np.zeros_like(candidates, dtype=bool), tumor_probs
+        return np.zeros(tumor_logits.shape, dtype=bool), full_probs
 
     seed_counts = None
     if use_hysteresis:
-        seeds = (tumor_probs >= float(seed_thr)) & (labeled > 0)
+        seeds = (sub_probs >= float(seed_thr)) & (labeled > 0)
         if not np.any(seeds):
-            return np.zeros_like(candidates, dtype=bool), tumor_probs
+            return np.zeros(tumor_logits.shape, dtype=bool), full_probs
         seed_counts = np.bincount(labeled[seeds], minlength=num_cc + 1)[1:]
 
     vox_vol_mm3 = float(np.prod(voxel_spacing_mm))
@@ -228,6 +326,7 @@ def clean_tumor_mask(tumor_logits, voxel_spacing_mm, ct_hu_dhw, config):
     eff_min_vox = max(min_vox, rel_min_vox)
 
     slices = ndimage.find_objects(labeled)
+    sub_hu = ct_hu_dhw[pb] if ct_hu_dhw is not None else None
     keep_ids = []
     for idx, vox_count in enumerate(counts.tolist()):
         comp_id = idx + 1
@@ -236,15 +335,16 @@ def clean_tumor_mask(tumor_logits, voxel_spacing_mm, ct_hu_dhw, config):
         if seed_counts is not None and int(seed_counts[idx]) < min(max(1, min_seed_vox), max(1, vox_count // 2)):
             continue
         comp_sl = slices[idx]
-        if ct_hu_dhw is not None and comp_sl is not None:
-            mean_hu = float(ct_hu_dhw[comp_sl][labeled[comp_sl] == comp_id].mean())
+        if sub_hu is not None and comp_sl is not None:
+            mean_hu = float(sub_hu[comp_sl][labeled[comp_sl] == comp_id].mean())
             if mean_hu < -280.0 or mean_hu > 700.0:
                 continue
         keep_ids.append(comp_id)
 
-    if not keep_ids:
-        return np.zeros_like(candidates, dtype=bool), tumor_probs
-    return np.isin(labeled, keep_ids), tumor_probs
+    out_mask = np.zeros(tumor_logits.shape, dtype=bool)
+    if keep_ids:
+        out_mask[pb] = np.isin(labeled, keep_ids)
+    return out_mask, full_probs
 
 
 def _clean_pelvic_intestine(organ_mask, ct_hu_dhw, spacing_dhw_mm):

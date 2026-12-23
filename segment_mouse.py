@@ -150,6 +150,7 @@ def main(argv=None):
             output_path=out_file,
             body_mask_path=body_out,
             orientation_mode=args.orientation_mode,
+            compute_stats=(args.csv is not None),
         )
         if not args.quiet:
             extra = f" + {body_out.name}" if body_out is not None else ""
